@@ -76,6 +76,50 @@ func TestStampNeverLowersNewerVersion(t *testing.T) {
 	}
 }
 
+// TestMigrateCreatesAccessJoinIndexes: the multi-org load-test stage
+// (COST-8626) showed that without indexes on the three join columns
+// access.Query filters through, every request sequential-scans whole tables
+// on a multi-tenant database (about 2.5x throughput loss at 1000 orgs).
+// Migrate must create them on both dialects.
+func TestMigrateCreatesAccessJoinIndexes(t *testing.T) {
+	db := testdb.Open(t) // already migrated
+
+	var query string
+	switch db.Driver {
+	case store.DriverSQLite:
+		query = `SELECT name FROM sqlite_master WHERE type = 'index'`
+	case store.DriverPostgres:
+		query = `SELECT indexname FROM pg_indexes`
+	default:
+		t.Fatalf("unsupported driver %q", db.Driver)
+	}
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatalf("list indexes: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"idx_group_principals_principal",
+		"idx_policies_group",
+		"idx_access_role",
+	} {
+		if !have[want] {
+			t.Errorf("index %s missing after Migrate", want)
+		}
+	}
+}
+
 // TestStampRaisesOlderVersion: the monotonic UPDATE still converges an older
 // stamp (and a stray duplicate row) up to this binary's version.
 func TestStampRaisesOlderVersion(t *testing.T) {

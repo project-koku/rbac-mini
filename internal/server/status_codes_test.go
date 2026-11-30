@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	"rbac-go/internal/store"
 	"rbac-go/internal/testdb"
 )
 
@@ -113,6 +115,30 @@ func TestUnexpectedErrorIs500(t *testing.T) {
 	}
 }
 
+// TestPermissionOptionsStoreErrorIsNot400 proves the permission-options
+// handler separates an invalid field (400) from a store failure (500/503):
+// with the permissions table gone, a valid field must not be reported as
+// "invalid field".
+func TestPermissionOptionsStoreErrorIsNot400(t *testing.T) {
+	db := testdb.Open(t)
+	s := New(db)
+	header := mint(t, "100001", "test_user", false)
+	if _, err := db.Exec(`ALTER TABLE permissions RENAME TO permissions_gone`); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/rbac/v1/permissions/options/?field=application", nil)
+	req.Header.Set("X-Rh-Identity", header)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if detail, status := errorsEnvelope(t, rec.Body.Bytes()); detail != "unexpected error" || status != "500" {
+		t.Errorf("detail=%q status=%q, want unexpected error / 500", detail, status)
+	}
+}
+
 // TestGroupWritesCrossTenantRoleIs404: the 404 for an unknown role stays
 // tenant-scoped — another tenant's role UUID is indistinguishable from a
 // missing one.
@@ -168,10 +194,13 @@ func TestStoreUnavailableClassification(t *testing.T) {
 		{"net op error", timeoutErr, true},
 		{"wrapped net error", fmt.Errorf("query: %w", &net.DNSError{Err: "no such host", IsNotFound: true}), true},
 		{"closed pool", errors.New("sql: database is closed"), true},
+		{"postgres cannot connect now", &pgconn.PgError{Code: "57P03"}, true},
+		{"wrapped postgres cannot connect now", fmt.Errorf("query: %w", &pgconn.PgError{Code: "57P03"}), true},
+		{"postgres query error", &pgconn.PgError{Code: "42601"}, false},
 	}
 	for _, tc := range cases {
-		if got := storeUnavailable(tc.err); got != tc.want {
-			t.Errorf("%s: storeUnavailable(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		if got := store.IsUnavailable(tc.err); got != tc.want {
+			t.Errorf("%s: store.IsUnavailable(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
 	}
 }

@@ -19,8 +19,10 @@ x-rh-identity shape; only the username varies.
 Failures are attributed, not just counted: every failed request is recorded by
 HTTP status (errors_by_status) and by kind (errors_by_kind: timeout,
 connection_error, http_4xx, http_5xx, client_exception). `errors` stays the
-grand total. --timeout (seconds, default 30) bounds each request, so a stalled
-server shows up as `timeout` rather than a long, anonymous run.
+grand total. --timeout (seconds, default 30) is the per-socket-operation
+timeout: it bounds each blocking connect/read, not the total request duration,
+so a server that trickles bytes can still outlive it without being counted as
+a timeout.
 
 Compares runs via --save/--compare JSON result files.
 """
@@ -96,8 +98,11 @@ def classify_exception(exc):
     return "client_exception"
 
 
-def record_http_error(errors, status):
+def record_http_status(errors, status):
     errors["by_status"][str(status)] = errors["by_status"].get(str(status), 0) + 1
+
+
+def record_http_kind(errors, status):
     errors["by_kind"]["http_5xx" if status >= 500 else "http_4xx"] += 1
 
 
@@ -127,9 +132,13 @@ def worker(base, path, headers_list, picks, timeout=30.0):
             try:
                 conn.request("GET", path, headers=headers)
                 resp = conn.getresponse()
+                if resp.status != 200:
+                    # Record the status as soon as the headers arrive: a body
+                    # read that times out must not lose it.
+                    record_http_status(errors, resp.status)
                 resp.read()
                 if resp.status != 200:
-                    record_http_error(errors, resp.status)
+                    record_http_kind(errors, resp.status)
                 else:
                     lat.append((time.perf_counter() - start) * 1000.0)
             except Exception as exc:
@@ -157,7 +166,7 @@ def main():
     ap.add_argument("--requests", type=int, default=2000, help="total requests")
     ap.add_argument("--warmup", type=int, default=200, help="warmup requests (excluded)")
     ap.add_argument("--timeout", type=float, default=30.0,
-                    help="per-request socket timeout in seconds (default 30); a stall past it is counted as 'timeout'")
+                    help="per-socket-operation timeout in seconds (default 30); a blocking connect/read past it is counted as 'timeout'")
     ap.add_argument("--save", default=None, help="write JSON result to file")
     ap.add_argument("--compare", default=None, help="compare against saved JSON result")
     args = ap.parse_args()

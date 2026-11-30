@@ -64,6 +64,15 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             # Stall well past the client's --timeout, then give up quietly.
             threading.Event().wait(TIMEOUT_S * 3)
             self.close_connection = True
+        elif mode == "headers_then_stall":
+            # Headers arrive, then the body never does: the client must keep
+            # the received status even though the body read times out.
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            threading.Event().wait(TIMEOUT_S * 3)
+            self.close_connection = True
         elif mode == "close":
             # Abrupt close: no status line at all.
             self.close_connection = True
@@ -101,11 +110,15 @@ class LoadtestHarness(unittest.TestCase):
             return json.load(f)
 
     def assert_consistent(self, result):
-        """errors stays the grand total and equals the per-kind sum."""
+        """errors stays the grand total and equals the per-kind sum.
+
+        A failed request can have a status without an http_* kind (headers
+        arrived, then the body read failed), so the status total only has to
+        stay within the error total.
+        """
         self.assertEqual(set(result["errors_by_kind"]), set(KINDS))
         self.assertEqual(result["errors"], sum(result["errors_by_kind"].values()))
-        http_total = result["errors_by_kind"]["http_4xx"] + result["errors_by_kind"]["http_5xx"]
-        self.assertEqual(sum(result["errors_by_status"].values()), http_total)
+        self.assertLessEqual(sum(result["errors_by_status"].values()), result["errors"])
 
     def test_healthy_run_has_empty_breakdown(self):
         result = self.run_loadtest(["200"])
@@ -133,6 +146,16 @@ class LoadtestHarness(unittest.TestCase):
         result = self.run_loadtest(["sleep"], requests=4)
         self.assertEqual(result["errors_by_kind"]["timeout"], 4)
         self.assertEqual(result["errors_by_status"], {})
+        self.assertEqual(result["errors"], 4)
+        self.assert_consistent(result)
+
+    def test_body_read_timeout_keeps_status(self):
+        # Headers say 503, then the body never arrives: the status must be
+        # recorded and the kind must stay `timeout`, not `http_5xx`.
+        result = self.run_loadtest(["headers_then_stall"], requests=4)
+        self.assertEqual(result["errors_by_status"], {"503": 4})
+        self.assertEqual(result["errors_by_kind"]["timeout"], 4)
+        self.assertEqual(result["errors_by_kind"]["http_5xx"], 0)
         self.assertEqual(result["errors"], 4)
         self.assert_consistent(result)
 

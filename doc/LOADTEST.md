@@ -413,21 +413,26 @@ with no Redis at all.
   exceptions). It always equals the sum of `errors_by_kind`, and older result files carry only
   this field.
 * `errors_by_status`: failed responses by HTTP status, for example `{"500": 2, "503": 1}`.
-  Empty when no failure had a status.
+  Empty when no failure had a status. A response whose headers arrived but whose
+  body read failed keeps its status here while counting as the body-read failure
+  kind below, so the status total can be smaller than `errors`.
 * `errors_by_kind`: every failure in exactly one bucket. All five keys are always present:
 
   | Kind | Means | Typical cause |
   |---|---|---|
-  | `timeout` | No complete response within `--timeout` | Server stall, exhausted pool, overload (Finding 3) |
+  | `timeout` | A blocking socket operation (connect or read) exceeded `--timeout` | Server stall, exhausted pool, overload (Finding 3) |
   | `connection_error` | Connection refused, reset, or closed without a response | Server down or restarting, dropped keep-alive |
   | `http_4xx` | Non-200 status below 500 | Wrong fixture or identity (401, 404), throttling (429) |
   | `http_5xx` | Status 500 or above | 503 is a store the server could not reach or that timed out (retryable); 500 is an unexpected server error |
   | `client_exception` | Any other client-side exception | Malformed response, bug in the harness |
 
-`--timeout` (seconds, default 30) is the per-request socket timeout. Lower it to make a stall
-visible quickly instead of waiting 30 s per request. Because each worker reuses one keep-alive
-connection, a timed-out request closes that connection and the worker opens a fresh one for the
-next request.
+`--timeout` (seconds, default 30) is the per-socket-operation timeout: it bounds
+each blocking connect or read, not the total request duration. A server that
+sends body bytes slowly enough can therefore complete a response that outlives
+`--timeout` without being counted as a timeout. Lower the value to make a silent
+stall visible quickly instead of waiting 30 s per request. Because each worker
+reuses one keep-alive connection, a timed-out request closes that connection and
+the worker opens a fresh one for the next request.
 
 How to read it: a run with `errors > 0` is not comparable on latency alone. Check
 `errors_by_kind` first. `timeout` or `connection_error` means the server stopped answering

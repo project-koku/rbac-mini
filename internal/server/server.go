@@ -1,14 +1,10 @@
 package server
 
 import (
-	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -296,34 +292,10 @@ func writeError(w http.ResponseWriter, code int, detail string) {
 	})
 }
 
-// storeUnavailable reports whether err means the store could not be reached or
-// did not answer in time (closed pool, dropped connection, network failure,
-// deadline), as opposed to a query that ran and failed. It is driver-agnostic:
-// it inspects only database/sql, context, io and net error values, never
-// driver-specific codes. Callers answer 503 for these (retryable) and 500 for
-// everything else.
-func storeUnavailable(err error) bool {
-	if err == nil {
-		return false
-	}
-	var netErr net.Error
-	switch {
-	case errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, driver.ErrBadConn),
-		errors.Is(err, sql.ErrConnDone),
-		errors.Is(err, io.EOF),
-		errors.Is(err, io.ErrUnexpectedEOF),
-		errors.As(err, &netErr):
-		return true
-	}
-	// database/sql exports no sentinel for a closed pool.
-	return strings.Contains(err.Error(), "sql: database is closed")
-}
-
 // writeStoreError answers a store failure: 503 when the store is unavailable
 // or timed out, 500 "unexpected error" for anything else.
 func writeStoreError(w http.ResponseWriter, err error) {
-	if storeUnavailable(err) {
+	if store.IsUnavailable(err) {
 		writeError(w, http.StatusServiceUnavailable, "database unreachable")
 		return
 	}
@@ -579,10 +551,16 @@ func (s *Server) handlePermissionOptions(w http.ResponseWriter, r *http.Request)
 	if field == "" {
 		field = "application"
 	}
+	switch field {
+	case "application", "resource_type", "verb":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid field")
+		return
+	}
 	filter, _ := permissionFilter(r)
 	values, err := permission.Options(s.db, user.OrgID, field, filter)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid field")
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": values})

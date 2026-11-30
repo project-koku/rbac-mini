@@ -9,6 +9,14 @@ INSIGHTS_RBAC_DIR="${INSIGHTS_RBAC_DIR:-$(cd "$RBAC_GO_DIR/.." && pwd)}"
 # Results for one stage live in results/<stage>/. Stages: baseline, native, and
 # later optimisation stages.
 STAGE="${STAGE:-baseline}"
+# A stage is a plain directory name: a path or dotted value (STAGE=./baseline,
+# STAGE=../baseline) would point RESULTS_DIR — and measure_config's run-file
+# cleanup — at another stage's committed results, and results/baseline/ is
+# never rewritten (AGENTS.md). Use RESULTS_DIR to target a custom directory.
+if ! [[ "$STAGE" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "STAGE must be a plain directory name (letters, digits, '_' or '-'), got '$STAGE'" >&2
+  return 2 2>/dev/null || exit 2
+fi
 RESULTS_DIR="${RESULTS_DIR:-$LOADTEST_DIR/results/$STAGE}"
 
 ORG_ID="${ORG_ID:-100001}"

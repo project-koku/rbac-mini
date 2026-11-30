@@ -408,6 +408,10 @@ class TestFixtureRowCounts(unittest.TestCase):
     def setUpClass(cls):
         cls.db = seeded_db(cls.SHAPE)
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.close()
+
     def count(self, table):
         return self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
@@ -480,16 +484,25 @@ class TestFixtureRowCounts(unittest.TestCase):
         for name, sql in crossings.items():
             self.assertEqual(self.db.execute(sql).fetchone()[0], 0, name)
 
-    def test_access_query_returns_exactly_the_expected_permissions(self):
+    def test_access_query_returns_exactly_the_expected_access(self):
         # Runs the real join (copied from access.go) for every identity, so a
-        # leak between orgs, a missing grant, or a wrong admin split fails here.
+        # leak between orgs, a missing grant, a wrong admin split or a foreign
+        # resource filter fails here.
         for oi, i, org, name, admin, active in go_fixture.identities(self.SHAPE):
             sql = ACCESS_SQL % (ADMIN_CLAUSE if admin else "")
-            got = {r[0] for r in self.db.execute(sql, (org, name))}
-            want = go_fixture.expected_permissions(oi, i, self.SHAPE)
+            got = {}
+            for perm, raw in self.db.execute(sql, (org, name)).fetchall():
+                filters = got.setdefault(perm, set())
+                if raw and raw != "{}":  # access.go treats NULL and {} as no restriction
+                    filters.add(json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")))
+            got = {perm: tuple(sorted(filters)) for perm, filters in got.items()}
+            want = go_fixture.expected_access(oi, i, self.SHAPE)
             self.assertEqual(got, want, name)
-        # orgs differ, so the check above can actually detect a leak
+        # orgs differ, so the permission part of the check can detect a leak
         self.assertNotEqual(go_fixture.org_permissions(0), go_fixture.org_permissions(1))
+        # orgs six apart share permission strings but not attribute filters,
+        # so the resource-definition part can detect a leak on its own
+        self.assertEqual(go_fixture.org_permissions(0), go_fixture.org_permissions(6))
 
 
 class TestFixtureFractions(unittest.TestCase):
@@ -508,17 +521,20 @@ class TestFixtureFractions(unittest.TestCase):
     def test_inactive_rows_are_written_with_is_active_zero(self):
         shape = go_fixture.Shape(orgs=10, groups=1, principals=10)
         db = seeded_db(shape)
+        self.addCleanup(db.close)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM principals WHERE is_active=0").fetchone()[0], 2)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM principals WHERE is_active=1").fetchone()[0], 98)
 
     def test_admin_split_is_half_in_the_database(self):
         shape = go_fixture.Shape(orgs=4, groups=2, principals=10)
         db = seeded_db(shape)
+        self.addCleanup(db.close)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM principals WHERE is_org_admin=1").fetchone()[0], 20)
 
     def test_resource_definitions_are_about_thirty_percent_of_access_rows(self):
         shape = go_fixture.Shape(orgs=30, groups=1, principals=1)
         db = seeded_db(shape)
+        self.addCleanup(db.close)
         access = db.execute("SELECT COUNT(*) FROM access WHERE tenant_id <> "
                             "(SELECT id FROM tenants WHERE org_id='public')").fetchone()[0]
         rds = db.execute("SELECT COUNT(*) FROM resource_definitions").fetchone()[0]
@@ -538,7 +554,8 @@ class TestFixtureFractions(unittest.TestCase):
 
 class StubAccessHandler(http.server.BaseHTTPRequestHandler):
     """Plays rbac-mini for go_fixture.verify: answers each identity from the
-    fixture model, optionally leaking another org's grants."""
+    fixture model (permissions and resourceDefinitions), optionally leaking
+    another org's grants or resource filters."""
 
     protocol_version = "HTTP/1.1"
 
@@ -550,10 +567,20 @@ class StubAccessHandler(http.server.BaseHTTPRequestHandler):
         org, name = ident["org_id"], ident["user"]["username"]
         oi = int(org) - go_fixture.ORG_BASE
         i = int(name.rsplit("-", 1)[1])
-        perms = set(go_fixture.expected_permissions(oi, i, self.server.shape))
+        access = go_fixture.expected_access(oi, i, self.server.shape)
         if self.server.leak and oi == 0:
-            perms |= set(go_fixture.org_permissions(1))
-        body = json.dumps({"data": [{"permission": p, "resourceDefinitions": []} for p in sorted(perms)]}).encode()
+            # distinct permission strings from a foreign org
+            for perm, rds in go_fixture.expected_access(1, i, self.server.shape).items():
+                access.setdefault(perm, rds)
+        if self.server.filter_leak and oi == 0:
+            # org 6 shares org 0's permission strings; swap in its resource
+            # filters so only the full-record comparison can catch it
+            foreign = go_fixture.expected_access(6, i, self.server.shape)
+            access = {perm: foreign.get(perm, rds) for perm, rds in access.items()}
+        data = [{"permission": perm,
+                 "resourceDefinitions": [{"attributeFilter": json.loads(f)} for f in rds]}
+                for perm, rds in sorted(access.items())]
+        body = json.dumps({"data": data}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -563,9 +590,10 @@ class StubAccessHandler(http.server.BaseHTTPRequestHandler):
 class TestVerifySample(unittest.TestCase):
     SHAPE = go_fixture.Shape(orgs=5, groups=2, principals=10)
 
-    def serve(self, leak):
+    def serve(self, shape=None, leak=False, filter_leak=False):
         stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubAccessHandler)
-        stub.shape, stub.leak, stub.daemon_threads = self.SHAPE, leak, True
+        stub.shape = shape or self.SHAPE
+        stub.leak, stub.filter_leak, stub.daemon_threads = leak, filter_leak, True
         threading.Thread(target=stub.serve_forever, daemon=True).start()
         self.addCleanup(stub.server_close)
         self.addCleanup(stub.shutdown)
@@ -581,6 +609,50 @@ class TestVerifySample(unittest.TestCase):
         problems = go_fixture.verify(url, "/api/rbac/v1", self.SHAPE, sample=50, application="cost-management")
         self.assertTrue(problems)
         self.assertIn("loaduser-100001-", problems[0])
+
+    def test_foreign_resource_filter_is_reported(self):
+        # Same permission strings, another org's attributeFilter values: only
+        # the full-record comparison catches it (orgs six apart share strings).
+        shape = go_fixture.Shape(orgs=7, groups=1, principals=10)
+        url = self.serve(shape=shape, filter_leak=True)
+        problems = go_fixture.verify(url, "/api/rbac/v1", shape, sample=70, application="cost-management")
+        self.assertTrue(problems)
+        self.assertTrue(any("loaduser-100001-" in p for p in problems))
+
+    def test_application_other_than_cost_management_is_rejected(self):
+        # The model (fixture grants + admin default) is cost-management only;
+        # a sources check would compare against the wrong expectations.
+        with self.assertRaises(ValueError):
+            go_fixture.verify("http://127.0.0.1:1", "/api/rbac/v1", self.SHAPE,
+                              sample=10, application="sources")
+
+
+class TestSampleIndexes(unittest.TestCase):
+    def test_population_smaller_than_sample_checks_every_identity(self):
+        shape = go_fixture.Shape(orgs=1, groups=1, principals=10)
+        self.assertEqual(go_fixture._sample_indexes(shape, 200), list(range(10)))
+
+    def test_sample_spread_is_even(self):
+        shape = go_fixture.Shape(orgs=1, groups=1, principals=10)
+        self.assertEqual(go_fixture._sample_indexes(shape, 5), [0, 2, 4, 6, 8])
+
+
+class TestStageNameGuard(unittest.TestCase):
+    def test_stage_must_be_a_plain_name(self):
+        # STAGE=./baseline or ../baseline must not redirect RESULTS_DIR (and
+        # measure_config's cleanup) into another stage's committed results;
+        # results/baseline/ is never rewritten.
+        env_sh = os.path.join(HERE, "env.sh")
+        for bad in ("./baseline", "../baseline", "foo/bar", "."):
+            proc = subprocess.run(["bash", "-c", f"source '{env_sh}'"],
+                                  env={**os.environ, "STAGE": bad},
+                                  capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0, bad)
+            self.assertIn("plain directory name", proc.stderr)
+        proc = subprocess.run(["bash", "-c", f"source '{env_sh}'"],
+                              env={**os.environ, "STAGE": "multi-org"},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0)
 
 
 class TestCaptureEnvMultiOrgProfile(unittest.TestCase):

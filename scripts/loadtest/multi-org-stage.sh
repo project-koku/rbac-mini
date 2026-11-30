@@ -101,6 +101,7 @@ if [ "${REPORT_ONLY:-0}" != 1 ]; then
     ORG_COUNT=1 FIXTURE=generated "$LOADTEST_DIR/measure.sh" order-check "$GO_PORT" "$GO_PREFIX"
   fi
 
+  HOST="$(uname -sm)"
   "$LOADTEST_DIR/capture-env.sh"
   {
     echo
@@ -108,33 +109,80 @@ if [ "${REPORT_ONLY:-0}" != 1 ]; then
     echo "  single-org:   default fixture (rbac-go bootstrap): 1 org ($ORG_ID), 1 group, $USER_COUNT users"
     if [ "$CONTROL_1ORG" = 1 ]; then
       echo "  control-1org: go_fixture.py, 1 org ($ORG_ID) x $GROUPS_PER_ORG groups x $PRINCIPALS_PER_ORG principals, admin=${ADMIN_PERCENT}%"
+      echo "  order-check:  control-1org configuration measured again after the multi-org run (drift check)"
     fi
-    echo "  order-check:  control-1org configuration measured again after the multi-org run (drift check)"
     echo "  go:           go_fixture.py, $ORG_COUNT orgs x $GROUPS_PER_ORG groups x $PRINCIPALS_PER_ORG principals, admin=${ADMIN_PERCENT}%, ANALYZE before measuring"
     echo "  baseline/go, go-pool/go: historical rows from other stages, recorded on other hardware (see their ENV.txt)"
   } >>"$RESULTS_DIR/ENV.txt"
+  # The configuration this stage was measured with, so REPORT_ONLY=1 re-renders
+  # with the labels, conditions and host that were actually recorded.
+  {
+    printf 'ORG_COUNT=%q\n' "$ORG_COUNT"
+    printf 'GROUPS_PER_ORG=%q\n' "$GROUPS_PER_ORG"
+    printf 'PRINCIPALS_PER_ORG=%q\n' "$PRINCIPALS_PER_ORG"
+    printf 'USER_COUNT=%q\n' "$USER_COUNT"
+    printf 'CONCURRENCY=%q\n' "$CONCURRENCY"
+    printf 'REQUESTS=%q\n' "$REQUESTS"
+    printf 'RUNS=%q\n' "$RUNS"
+    printf 'CONTROL_1ORG=%q\n' "$CONTROL_1ORG"
+    printf 'ADMIN_PERCENT=%q\n' "$ADMIN_PERCENT"
+    printf 'HOST=%q\n' "$HOST"
+  } >"$RESULTS_DIR/stage-config.sh"
 fi
 
-HOST="$(uname -sm)"
-python3 "$LOADTEST_DIR/report.py" --results-dir "$RESULTS_DIR" \
-  --group "go=multi-org $ORG_COUNT""x$GROUPS_PER_ORG""x$PRINCIPALS_PER_ORG" \
-  --group "control-1org=control 1x$GROUPS_PER_ORG""x$PRINCIPALS_PER_ORG" \
-  --group "order-check=control re-run" \
-  --group "single-org=single-org 1x1x$USER_COUNT" \
-  --group "baseline/go=baseline M1 x-host" \
-  --group "go-pool/go=go-pool M1 x-host" \
-  --subtitle "C$CONCURRENCY, $REQUESTS requests per run, median of $RUNS runs. First four rows: one session on $HOST; last two (x-host): other hardware, context only" \
+# Labels, conditions and host come from the recorded configuration when
+# re-rendering: a REPORT_ONLY run with different knobs (or on another host)
+# must not mislabel the recorded rows.
+if [ "${REPORT_ONLY:-0}" = 1 ]; then
+  if [ -f "$RESULTS_DIR/stage-config.sh" ]; then
+    source "$RESULTS_DIR/stage-config.sh"
+  else
+    echo "warning: $RESULTS_DIR/stage-config.sh not found; labelling with the current environment" >&2
+    HOST="$(uname -sm)"
+  fi
+fi
+
+# Control rows are only reported when they were measured: with CONTROL_1ORG=0
+# the control and order-check groups are dropped, so stale run files from an
+# earlier session cannot appear as same-session rows.
+report_groups=(
+  --group "go=multi-org $ORG_COUNT""x$GROUPS_PER_ORG""x$PRINCIPALS_PER_ORG"
+)
+if [ "$CONTROL_1ORG" = 1 ]; then
+  report_groups+=(
+    --group "control-1org=control 1x$GROUPS_PER_ORG""x$PRINCIPALS_PER_ORG"
+    --group "order-check=control re-run"
+  )
+fi
+report_groups+=(
+  --group "single-org=single-org 1x1x$USER_COUNT"
+  --group "baseline/go=baseline M1 x-host"
+  --group "go-pool/go=go-pool M1 x-host"
+)
+
+if [ "$CONTROL_1ORG" = 1 ]; then
+  first_rows="four"
+  recorded_rows='`multi-org`, `control`, `control re-run` and `single-org`'
+  control_bullets='* `control`: the generated fixture with one org; same generator and grants as multi-org.
+* `control re-run`: the `control` configuration measured again after the multi-org run;
+  if it matches `control`, the multi-org delta is not drift accumulated over the session.
+'
+else
+  first_rows="two"
+  recorded_rows='`multi-org` and `single-org`'
+  control_bullets=''
+fi
+
+python3 "$LOADTEST_DIR/report.py" --results-dir "$RESULTS_DIR" "${report_groups[@]}" \
+  --subtitle "C$CONCURRENCY, $REQUESTS requests per run, median of $RUNS runs. First $first_rows rows: one session on $HOST; last two (x-host): other hardware, context only" \
   --intro "## Same-host comparison (primary)
 
-Rows \`multi-org\`, \`control\`, \`control re-run\` and \`single-org\` were recorded in one session on this host
+Rows $recorded_rows were recorded in one session on this host
 ($HOST, see ENV.txt) with the same image, concurrency ($CONCURRENCY), requests per run
 ($REQUESTS) and runs ($RUNS). Compare these with each other.
 
 * \`single-org\`: the default fixture (1 org, 1 group, $USER_COUNT users).
-* \`control\`: the generated fixture with one org; same generator and grants as multi-org.
-* \`control re-run\`: the \`control\` configuration measured again after the multi-org run;
-  if it matches \`control\`, the multi-org delta is not drift accumulated over the session.
-* \`multi-org\`: the generated fixture with $ORG_COUNT orgs.
+$control_bullets* \`multi-org\`: the generated fixture with $ORG_COUNT orgs.
 
 ## Cross-host context only
 

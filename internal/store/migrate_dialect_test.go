@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 
@@ -80,44 +81,72 @@ func TestStampNeverLowersNewerVersion(t *testing.T) {
 // (COST-8626) showed that without indexes on the three join columns
 // access.Query filters through, every request sequential-scans whole tables
 // on a multi-tenant database (about 2.5x throughput loss at 1000 orgs).
-// Migrate must create them on both dialects.
+// Migrate must create them, on the right table and column, on both dialects.
 func TestMigrateCreatesAccessJoinIndexes(t *testing.T) {
 	db := testdb.Open(t) // already migrated
 
-	var query string
-	switch db.Driver {
-	case store.DriverSQLite:
-		query = `SELECT name FROM sqlite_master WHERE type = 'index'`
-	case store.DriverPostgres:
-		query = `SELECT indexname FROM pg_indexes`
-	default:
-		t.Fatalf("unsupported driver %q", db.Driver)
+	want := []struct{ index, table, column string }{
+		{"idx_group_principals_principal", "group_principals", "principal_id"},
+		{"idx_policies_group", "policies", "group_id"},
+		{"idx_access_role", "access", "role_id"},
 	}
-	rows, err := db.Query(query)
+	for _, w := range want {
+		var table, column string
+		switch db.Driver {
+		case store.DriverSQLite:
+			// sqlite_master names the indexed table, PRAGMA index_info the
+			// indexed columns. The index name is a compile-time constant, so
+			// interpolating it into the PRAGMA is safe.
+			if err := db.QueryRow(`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?`,
+				w.index).Scan(&table); err != nil {
+				t.Fatalf("index %s: %v", w.index, err)
+			}
+			column = sqliteIndexFirstColumn(t, db, w.index)
+		case store.DriverPostgres:
+			// current_schema() keeps the lookup off same-named indexes in
+			// other schemas; indrelid is the indexed table, indkey[0] the
+			// first indexed column.
+			err := db.QueryRow(`
+				SELECT t.relname, a.attname
+				FROM pg_index i
+				JOIN pg_class idx ON idx.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = idx.relnamespace
+				JOIN pg_class t ON t.oid = i.indrelid
+				JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+				WHERE n.nspname = current_schema() AND idx.relname = ?`, w.index).Scan(&table, &column)
+			if err != nil {
+				t.Fatalf("index %s: %v", w.index, err)
+			}
+		default:
+			t.Fatalf("unsupported driver %q", db.Driver)
+		}
+		if table != w.table || column != w.column {
+			t.Errorf("index %s is on %s(%s), want %s(%s)", w.index, table, column, w.table, w.column)
+		}
+	}
+}
+
+// sqliteIndexFirstColumn returns the first indexed column of a SQLite index.
+func sqliteIndexFirstColumn(t *testing.T, db *store.DB, index string) string {
+	t.Helper()
+	rows, err := db.Query(`PRAGMA index_info(` + index + `)`)
 	if err != nil {
-		t.Fatalf("list indexes: %v", err)
+		t.Fatalf("pragma index_info(%s): %v", index, err)
 	}
 	defer func() { _ = rows.Close() }()
-	have := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatal(err)
-		}
-		have[name] = true
+	if !rows.Next() {
+		t.Fatalf("index %s has no columns", index)
+	}
+	var seq int
+	var cid sql.NullInt64
+	var name sql.NullString
+	if err := rows.Scan(&seq, &cid, &name); err != nil {
+		t.Fatalf("index %s columns: %v", index, err)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
-		"idx_group_principals_principal",
-		"idx_policies_group",
-		"idx_access_role",
-	} {
-		if !have[want] {
-			t.Errorf("index %s missing after Migrate", want)
-		}
-	}
+	return name.String
 }
 
 // TestStampRaisesOlderVersion: the monotonic UPDATE still converges an older

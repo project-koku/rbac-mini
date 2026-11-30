@@ -11,7 +11,7 @@ so the database and the X-Rh-Identity headers cannot drift apart.
       | docker exec -i rbac-baseline-db psql -U postgres -d rbacgo -v ON_ERROR_STOP=1 -q
 
   # check a running service answers every sampled identity with exactly its
-  # own org's grants (tenant isolation under volume)
+  # own org's grants, resource filters included (tenant isolation under volume)
   python3 go_fixture.py verify --base-url http://localhost:18093 --orgs 1000 ...
 
 Shape per org (org ids ORG_BASE, ORG_BASE+1, ...):
@@ -105,15 +105,29 @@ def identities(shape):
                    is_active(oi * shape.principals + i))
 
 
-def expected_permissions(org_index, i, shape):
-    """The permission strings GET /access/?application=cost-management must
-    return for principal i of an org (empty when inactive)."""
+def _canonical_rds(entries):
+    """resourceDefinitions from an API response as a sorted tuple of canonical
+    filter strings, so records compare independent of ordering."""
+    return tuple(sorted(json.dumps(e.get("attributeFilter"), sort_keys=True, separators=(",", ":"))
+                        for e in entries))
+
+
+def expected_access(org_index, i, shape):
+    """The full GET /access/?application=cost-management records for principal
+    i of an org: permission -> canonical resourceDefinitions ({} when
+    inactive). The first org permission carries the org's attributeFilter; the
+    admin-default permission carries none. Orgs six apart share permission
+    strings but not filters, so a foreign filter is detectable."""
     if not is_active(org_index * shape.principals + i):
-        return set()
-    perms = set(org_permissions(org_index))
+        return {}
+    oid = org_id(org_index, shape.org_base)
+    canonical = json.dumps(_attribute_filter(org_index, oid), sort_keys=True, separators=(",", ":"))
+    out = {}
+    for k, perm in enumerate(org_permissions(org_index)):
+        out[perm] = (canonical,) if k == 0 else ()
     if is_admin(i, shape.admin_fraction):
-        perms.add(ADMIN_DEFAULT_PERMISSION)
-    return perms
+        out[ADMIN_DEFAULT_PERMISSION] = ()
+    return out
 
 
 def _uuid(kind, n):
@@ -203,7 +217,8 @@ def _sample_indexes(shape, sample):
     """Evenly strided identity indexes, plus a few inactive principals so the
     empty-access invariant is always part of the sample."""
     total = shape.orgs * shape.principals
-    picks = {int(k * total / sample) for k in range(min(sample, total))}
+    effective = min(sample, total)  # a population smaller than the sample is checked in full
+    picks = {int(k * total / effective) for k in range(effective)}
     inactive = [n for n in range(total) if not is_active(n)]
     picks.update(inactive[:5])
     return sorted(picks)
@@ -211,8 +226,13 @@ def _sample_indexes(shape, sample):
 
 def verify(base_url, api_prefix, shape, sample, application="cost-management", timeout=30):
     """GET /access/ for a spread of identities and compare each answer with the
-    fixture model. Returns a list of problem strings (empty means isolation and
-    grants are exactly as designed)."""
+    fixture model, permission and resourceDefinitions alike. Returns a list of
+    problem strings (empty means isolation and grants are exactly as designed)."""
+    if application != "cost-management":
+        raise ValueError("application must be cost-management: the fixture's grants and the "
+                         "admin-default model are cost-management only")
+    if sample < 1:
+        raise ValueError("sample must be at least 1")
     ids = list(identities(shape))
     problems = []
     for n in _sample_indexes(shape, sample):
@@ -222,13 +242,14 @@ def verify(base_url, api_prefix, shape, sample, application="cost-management", t
                                      headers={"X-Rh-Identity": _identity_header(oid, name, admin)})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                got = {e["permission"] for e in json.load(resp)["data"]}
+                got = {e["permission"]: _canonical_rds(e.get("resourceDefinitions") or [])
+                       for e in json.load(resp)["data"]}
         except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
             problems.append(f"{name}: request failed: {exc}")
             continue
-        want = expected_permissions(oi, i, shape)
+        want = expected_access(oi, i, shape)
         if got != want:
-            problems.append(f"{name}: expected {sorted(want)}, got {sorted(got)}")
+            problems.append(f"{name}: expected {want}, got {got}")
     return problems
 
 
@@ -265,7 +286,10 @@ def main(argv=None):
     if args.command == "sql":
         sys.stdout.write(render(shape))
         return 0
-    problems = verify(args.base_url, args.api_prefix, shape, args.sample, args.application)
+    try:
+        problems = verify(args.base_url, args.api_prefix, shape, args.sample, args.application)
+    except ValueError as exc:
+        sys.exit(str(exc))
     checked = len(_sample_indexes(shape, args.sample))
     if problems:
         print(f"FAIL: {len(problems)} of {checked} sampled identities did not match", file=sys.stderr)

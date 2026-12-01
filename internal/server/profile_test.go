@@ -30,6 +30,9 @@ func accessGET(t *testing.T, s *Server, header, target string) *httptest.Respons
 func TestAccessQueryTimingSpanEmits(t *testing.T) {
 	t.Setenv("RBAC_GO_PROFILE", "1")
 	s, header := testServerSeeded(t)
+	if s.profileLog == nil {
+		t.Fatal("profileLog is nil with RBAC_GO_PROFILE=1, want non-nil sink from New")
+	}
 	var lines []string
 	s.profileLog = func(line string) { lines = append(lines, line) }
 

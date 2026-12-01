@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -29,14 +28,12 @@ type Server struct {
 	db       *store.DB
 	mux      *http.ServeMux
 	requests *prometheus.CounterVec
-	// profileLog is non-nil only when RBAC_GO_PROFILE=1 (see profile.go).
-	profileLog func(string)
 }
 
 // New returns the HTTP handler with the v1 routes registered. Metrics use a
 // per-Server registry so test servers stay isolated.
 func New(db *store.DB) *Server {
-	s := &Server{db: db, mux: http.NewServeMux(), profileLog: profileLogger()}
+	s := &Server{db: db, mux: http.NewServeMux()}
 	s.requests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rbac_api_requests_total",
 		Help: "Total v1 API requests by endpoint (url_name analogue).",
@@ -334,7 +331,6 @@ var validStatus = map[string]bool{
 
 // handleAccess serves GET /api/rbac/v1/access/ (SPEC §2, openapi subset).
 func (s *Server) handleAccess(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
 	user, err := identity.Parse(r.Header.Get("X-Rh-Identity"))
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -390,9 +386,7 @@ func (s *Server) handleAccess(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	queryStart := time.Now()
 	entries, err := access.Query(s.db, user.OrgID, principal, apps, user.Admin)
-	queryDur := time.Since(queryStart)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -451,15 +445,11 @@ func (s *Server) handleAccess(w http.ResponseWriter, r *http.Request) {
 		links["last"] = link(zero)
 	}
 
-	encodeStart := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"meta":  map[string]any{"count": total},
 		"links": links,
 		"data":  page,
 	})
-	if s.profileLog != nil {
-		s.emitAccessProfile(queryDur, time.Since(encodeStart), time.Since(start))
-	}
 }
 
 // permissionFilter builds the query filter shared by list + options.

@@ -115,10 +115,8 @@ steady hot-path load, not a replay of koku traffic.
 
 Reading it:
 
-* **`replicas × 25` holds exactly**: 3 × 25 = 75 `costonprem_rbac` sessions.
-* **Instance-wide**: Mini's 75 plus koku's 7 are 83 client backends of
-  `100 − 3 reserved = 97` usable. A fourth replica would need 100 more
-  Mini sessions and could not all connect.
+* **`replicas × 25` as a ceiling validated**: 3 × 25 = 75 `costonprem_rbac` sessions was the observed peak — a healthy run may use fewer, `replicas × 25` is the capacity to budget.
+* **Instance-wide**: 83 client backends of `100 − 3 reserved = 97` usable (75 Mini + 7 koku + 1 other backend such as `rdsadmin`/`autovacuum`; see `02-instance-wide-totals.txt`). A fourth replica could add up to 25 more Mini sessions to reach 100 total, and the shared instance may still not have capacity for all of them.
 * **Pool is mostly idle**: 0–3 of the 75 sessions were active at any sample,
   consistent with the C100 result in the concurrency sweep.
 * **No failure**: no `FATAL`/`too many connections` in any of the three

@@ -121,8 +121,9 @@ either direction never deletes or rewrites the other side's data (see
 Each `rbac-mini serve` process holds **up to 25** Postgres connections
 (`MaxOpenConns = MaxIdleConns = 25`,
 [store.go](../internal/store/store.go); a fixed constant, not an env var or CR
-field). The pool opens lazily: a replica at rest holds about 1 idle session and
-only reaches 25 under concurrent `GET /access/` load.
+field). The pool opens lazily and reaches 25 under concurrent `GET /access/`
+load. After load stops, up to 25 idle sessions can remain for up to 5 minutes
+before the pool closes them.
 
 The operator knob is `spec.rbac.api.replicas` (default **1** in every sizing
 profile; `backend: go` has no `rbac-worker`). Ceiling for Mini alone:

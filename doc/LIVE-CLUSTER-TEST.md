@@ -89,8 +89,8 @@ oc -n cost-byoi exec deploy/<cr>-rbac-api -- \
 ### Multi-replica connection check (COST-8622)
 
 With `spec.rbac.api.replicas: 3`, drive steady `/access/` load and sample the
-shared Postgres (BYOI namespace shown as `cost-byoi-infra`); expect about
-`replicas × 25` `costonprem_rbac` sessions
+shared Postgres (BYOI namespace shown as `cost-byoi-infra`); 75 was the
+observed peak for `costonprem_rbac` — budget `replicas × 25` as the ceiling
 ([budget](OPERATOR-SWAP.md#postgres-connection-budget-cost-8622)):
 
 ```bash

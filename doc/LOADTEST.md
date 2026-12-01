@@ -435,6 +435,22 @@ python3 scripts/loadtest/report.py --results-dir scripts/loadtest/results/concur
 Run the settings one at a time. Two load runs started together compete for the host and
 invalidate the numbers.
 
+### Profile where a request spends its time
+
+Set `RBAC_GO_PROFILE=1` on the rbac-go process (host process, or `docker run -e
+RBAC_GO_PROFILE=1`) and every `GET /access/` logs one line to stderr:
+
+```
+access_profile query_ms=0.241 encode_ms=0.008 total_ms=0.424
+```
+
+`query_ms` is `access.Query` (database round trip, scan, `attribute_filter` decode),
+`encode_ms` is the JSON encode, and `total_ms` is the whole handler, so `total_ms - query_ms -
+encode_ms` is identity parsing, the tenant upsert, and pagination. Subtract `total_ms` from the
+latency the load tool reports to get the client-to-server hop. The flag is off by default and
+changes neither the response nor the SQL. Leave it off for the published numbers: logging to
+the container's stderr raised the client-side p50 by about 0.2 ms in the COST-8623 runs.
+
 ### Other entry points
 
 | Command | Use |
@@ -665,12 +681,20 @@ outside the product coverage gate.
   backends instance-wide, no `too many connections` errors
   ([evidence and pool-tunability recommendation](notes/COST-8622-pool-tunability.md)).
   The pool stays fixed at 25.
-* **Profile the remaining cost**: the container p50 is 3.5 ms at C20 and the native Postgres
+* ~~**Profile the remaining cost**: the container p50 is 3.5 ms at C20 and the native Postgres
   p50 is 1.4 ms. The query plan and the JSON encoding are the next things to look at, but no
   profile has been taken. The sweep suggests the gap is at least partly the container network
-  path, not the query.
-  **Resolution (2026-11-19):** Very-low-priority profile ticket —
-  [COST-8623](https://redhat.atlassian.net/browse/COST-8623) (pair with B3 re-measure when useful).
+  path, not the query.~~
+  **Resolved in [COST-8623](https://redhat.atlassian.net/browse/COST-8623):** re-measured at
+  C20 on the shared-bridge harness (Linux x86_64, Ryzen 7 PRO 7840HS, Docker 6 CPUs, same host
+  and session for both rows, median of 3 runs): container p50 1.56 ms vs native Postgres on
+  localhost 1.29 ms, a gap of about 0.27 ms, not 2 ms. The 3.5 ms vs 1.4 ms figures are the
+  M1 / Docker Desktop rows that predate the bridge network. The remaining gap is the
+  application-to-Postgres round trip over the bridge (two per request, about 0.13 ms each);
+  the query plan (about 0.07 ms planned execution, identical in both) and the JSON encode
+  (about 0.01 ms) contribute almost nothing. No product change is warranted. The
+  `RBAC_GO_PROFILE=1` span log used for the split is described under
+  [Profile where a request spends its time](#profile-where-a-request-spends-its-time).
 * **Re-measure after shared-bridge harness** (B3 done in scripts): Postgres, Valkey, and both
   apps now share `LOADTEST_NETWORK` and use container DNS instead of
   `host.docker.internal`. Re-run C20–C100 (and optionally the go-pool stage) so the
